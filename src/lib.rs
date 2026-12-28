@@ -131,3 +131,5 @@ mod tests {
         assert_eq!(b.epoch, 1);
     }
 }
+
+pub mod cas;
