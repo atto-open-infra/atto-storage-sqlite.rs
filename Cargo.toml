@@ -8,3 +8,7 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[dependencies.atto-object-store]
+git = "https://github.com/atto-open-infra/atto-object-store.rs.git"
+rev = "401689d9b568f9afca3654e0006a25e2abb3cc9c"
