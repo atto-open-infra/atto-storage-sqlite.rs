@@ -13,6 +13,7 @@ pub enum Error {
     UnsupportedJournalMode,
     InvalidMessage,
     MessageIdReuse,
+    Retired,
 }
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
@@ -46,6 +47,7 @@ impl Store {
                 revision INTEGER NOT NULL CHECK(revision >= 0),
                 payload BLOB NOT NULL
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS actor_retirements(actor TEXT PRIMARY KEY, destination TEXT NOT NULL, epoch INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS actor_inbox (
                 actor TEXT NOT NULL, message TEXT NOT NULL, input BLOB NOT NULL,
                 revision INTEGER NOT NULL CHECK(revision > 0), PRIMARY KEY(actor,message)
@@ -125,6 +127,16 @@ impl Store {
     }
 }
 fn read(db: &Connection, actor: &str) -> Result<Option<State>> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM actor_retirements WHERE actor=?1)",
+        [actor],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(Error::Retired);
+    }
+    read_snapshot(db, actor)
+}
+fn read_snapshot(db: &Connection, actor: &str) -> Result<Option<State>> {
     Ok(db
         .query_row(
             "SELECT epoch,revision,payload FROM actors WHERE actor=?1",
