@@ -48,11 +48,48 @@ impl Store {
     /// Acknowledgements advance the checkpoint position independently of actor writes.
     /// The epoch lives in the enclosing manifest so an ownership change alone preserves bytes.
     pub fn snapshot(&mut self, actor: &str, epoch: i64) -> Result<Snapshot> {
+        self.capture(actor, epoch, None)
+    }
+    /// Irreversible local retirement for an externally authorized handoff.
+    /// Drain admissions and downstream deliveries first. All writers must use
+    /// this version. Reissue with the same destination after a lost response.
+    pub fn retire_for_handoff(
+        &mut self,
+        actor: &str,
+        epoch: i64,
+        destination: &str,
+    ) -> Result<Snapshot> {
+        if destination.is_empty()
+            || destination.len() > 128
+            || destination.contains('\0')
+            || epoch == i64::MAX
+        {
+            return Err(Error::InvalidMessage);
+        }
+        self.capture(actor, epoch, Some(destination))
+    }
+    fn capture(&mut self, actor: &str, epoch: i64, destination: Option<&str>) -> Result<Snapshot> {
         if actor.is_empty() || actor.contains('\0') {
             return Err(Error::InvalidMessage);
         }
-        let tx = self.db.transaction()?;
-        let state = read(&tx, actor)?.ok_or(Error::Missing)?;
+        let mode = if destination.is_some() {
+            TransactionBehavior::Immediate
+        } else {
+            TransactionBehavior::Deferred
+        };
+        let tx = self.db.transaction_with_behavior(mode)?;
+        let state = read_snapshot(&tx, actor)?.ok_or(Error::Missing)?;
+        if let Some(target) = destination {
+            tx.execute("INSERT INTO actor_retirements(actor,destination,epoch) VALUES(?1,?2,?3) ON CONFLICT(actor) DO NOTHING",params![actor,target,epoch])?;
+            let same: bool = tx.query_row(
+                "SELECT destination=?2 AND epoch=?3 FROM actor_retirements WHERE actor=?1",
+                params![actor, target, epoch],
+                |r| r.get(0),
+            )?;
+            if !same {
+                return Err(Error::Retired);
+            }
+        }
         if state.epoch != epoch {
             return Err(Error::StaleEpoch);
         }
@@ -170,6 +207,43 @@ impl Store {
 mod tests {
     use super::*;
     use crate::messaging::Receipt;
+    #[test]
+    fn retirement_survives_restart_and_blocks_every_old_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("old");
+        let mut a = Store::open(&path).unwrap();
+        let mut b = Store::open(&path).unwrap();
+        a.acquire("x").unwrap();
+        a.apply_message("x", 1, 0, "m", b"in", b"state", b"out")
+            .unwrap();
+        assert!(a.retire_for_handoff("x", 2, "new").is_err());
+        assert_eq!(b.pending_messages("x", 1, 10).unwrap().len(), 1);
+        let cut = a.retire_for_handoff("x", 1, "new").unwrap();
+        assert!(matches!(b.commit("x", 1, 1, b"bad"), Err(Error::Retired)));
+        assert!(matches!(
+            b.apply_message("x", 1, 1, "n", b"in", b"s", b"o"),
+            Err(Error::Retired)
+        ));
+        assert!(matches!(
+            b.pending_messages("x", 1, 10),
+            Err(Error::Retired)
+        ));
+        assert!(matches!(
+            b.acknowledge_message("x", 1, "m"),
+            Err(Error::Retired)
+        ));
+        drop(a);
+        drop(b);
+        let mut c = Store::open(&path).unwrap();
+        assert!(matches!(c.acquire("x"), Err(Error::Retired)));
+        assert!(matches!(
+            c.retire_for_handoff("x", 1, "other"),
+            Err(Error::Retired)
+        ));
+        assert_eq!(c.retire_for_handoff("x", 1, "new").unwrap(), cut);
+        assert_eq!(c.snapshot("x", 1).unwrap(), cut);
+        c.acquire("unrelated").unwrap();
+    }
     #[test]
     fn full_restore_and_atomic_rejection() {
         let d = tempfile::tempdir().unwrap();
